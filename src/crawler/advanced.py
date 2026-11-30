@@ -226,18 +226,25 @@ class AdvancedCrawler(AsyncCrawler):
         self.stats.started_at = started
         self.stats.finished_at = finished
         self.stats.max_pages_target = target
+        blocked_set = set(self.blocked_urls)
         for url, page in self.processed_urls.items():
             body_len = len(page.get("text") or "")
             code = int(page.get("status_code") or 200)
             self.stats.record_success(url, status_code=code, body_len=body_len)
-        for url in self.blocked_urls:
+        for url in blocked_set:
             self.stats.record_blocked(url)
         for url, err in self.failed_urls.items():
+            if url in blocked_set:
+                continue
             code = None
-            for token, sc in (("404", 404), ("403", 403), ("503", 503), ("429", 429)):
-                if token in err:
-                    code = sc
-                    break
+            meta = self.response_meta.get(url) or {}
+            if meta.get("status_code") is not None:
+                code = int(meta["status_code"])
+            else:
+                for token, sc in (("404", 404), ("403", 403), ("503", 503), ("429", 429)):
+                    if token in err:
+                        code = sc
+                        break
             self.stats.record_failure(url, status_code=code)
 
     def get_stats(self) -> dict:

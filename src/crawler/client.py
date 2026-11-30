@@ -108,8 +108,12 @@ class AsyncCrawler:
         self.url_depth: dict[str, int] = {}
         self.blocked_urls: list[str] = []
         self.fetch_errors: dict[str, str] = {}
+        self.response_meta: dict[str, dict] = {}
         self._last_request_at: float | None = None
         self._observed_gaps: list[float] = []
+        self._domain_locks: dict[str, asyncio.Lock] = {}
+        self._domain_last_request: dict[str, float] = {}
+        self._domain_meta_lock = asyncio.Lock()
 
     def _timeout(self) -> aiohttp.ClientTimeout:
         scale = self._attempt_timeout_scale if self.grow_timeouts_on_retry else 1.0
@@ -193,9 +197,16 @@ class AsyncCrawler:
         except Exception as e:
             logger.warning("storage flush error: %s", e)
 
+    async def _lock_for_domain(self, domain: str) -> asyncio.Lock:
+        async with self._domain_meta_lock:
+            if domain not in self._domain_locks:
+                self._domain_locks[domain] = asyncio.Lock()
+            return self._domain_locks[domain]
+
     async def _polite_wait(self, url: str, user_agent: str) -> bool:
         """
-        Robots check + delays + rate limit.
+        Robots check + per-domain delay + rate limit.
+        Serialized per domain so concurrent tasks cannot skip min_delay / Crawl-delay.
         Returns False if robots.txt forbids the URL.
         """
         domain = urlparse(url).netloc.lower()
@@ -203,28 +214,36 @@ class AsyncCrawler:
         if self.respect_robots:
             await self.robots.ensure_robots(url)
             if not self.robots.can_fetch(url, user_agent):
-                self.blocked_urls.append(url)
+                if url not in self.blocked_urls:
+                    self.blocked_urls.append(url)
                 logger.info("blocked by robots.txt: %s", url)
                 return False
             crawl_delay = self.robots.get_crawl_delay(user_agent, domain=domain)
 
-        extra = max(self.min_delay, crawl_delay)
+        required_gap = max(self.min_delay, crawl_delay)
         if self.jitter > 0:
-            extra += random.uniform(0.0, self.jitter)
-        if extra > 0:
-            await asyncio.sleep(extra)
+            required_gap += random.uniform(0.0, self.jitter)
 
-        await self.rate_limiter.acquire(domain)
+        lock = await self._lock_for_domain(domain)
+        async with lock:
+            now = time.monotonic()
+            last = self._domain_last_request.get(domain, 0.0)
+            wait = required_gap - (now - last) if last > 0 else 0.0
+            if wait > 0:
+                await asyncio.sleep(wait)
 
-        now = time.monotonic()
-        if self._last_request_at is not None:
-            self._observed_gaps.append(now - self._last_request_at)
-            self._observed_gaps = self._observed_gaps[-200:]
-        self._last_request_at = now
+            await self.rate_limiter.acquire(domain)
+
+            now = time.monotonic()
+            if self._last_request_at is not None:
+                self._observed_gaps.append(now - self._last_request_at)
+                self._observed_gaps = self._observed_gaps[-200:]
+            self._last_request_at = now
+            self._domain_last_request[domain] = now
         return True
 
     async def _fetch_once(self, url: str, user_agent: str | None = None) -> str:
-        """Single attempt; raises classified crawler errors."""
+        """Single attempt; raises classified crawler errors. Stores real HTTP meta."""
         if self.circuit_breaker is not None and not self.circuit_breaker.allow(url):
             raise TransientError(f"circuit open for {urlparse(url).netloc}", url=url)
 
@@ -241,6 +260,12 @@ class AsyncCrawler:
         )
         try:
             async with session.get(url, headers=headers, timeout=timeout) as response:
+                raw_ct = response.headers.get("Content-Type", "") or ""
+                content_type = raw_ct.split(";", 1)[0].strip() or "application/octet-stream"
+                self.response_meta[url] = {
+                    "status_code": int(response.status),
+                    "content_type": content_type,
+                }
                 if response.status >= 400:
                     body_preview = ""
                     try:
@@ -254,7 +279,7 @@ class AsyncCrawler:
                     )
                     raise err
                 text = await response.text()
-                logger.info("ok %s (%s bytes)", url, len(text))
+                logger.info("ok %s status=%s (%s bytes)", url, response.status, len(text))
                 if self.circuit_breaker is not None:
                     self.circuit_breaker.record_success(url)
                 return text
@@ -275,14 +300,13 @@ class AsyncCrawler:
 
     async def fetch_url(self, url: str) -> str:
         user_agent = self._pick_user_agent()
-
-        if not await self._polite_wait(url, user_agent):
-            return ""
-
         self._attempt_timeout_scale = 1.0
         attempt_box = {"n": 0}
 
         async def _attempt(u: str) -> str:
+            # Politeness on every attempt (including retries): robots, delay, rate limit
+            if not await self._polite_wait(u, user_agent):
+                raise PermanentError("blocked by robots.txt", url=u)
             attempt_box["n"] += 1
             if self.grow_timeouts_on_retry and attempt_box["n"] > 1:
                 self._attempt_timeout_scale = 1.0 + 0.5 * (attempt_box["n"] - 1)
@@ -294,6 +318,11 @@ class AsyncCrawler:
         except (TransientError, PermanentError, NetworkError, ParseError) as e:
             msg = f"{type(e).__name__}: {e}"
             self.fetch_errors[url] = msg
+            if url in self.blocked_urls or "blocked by robots.txt" in str(e):
+                if url not in self.blocked_urls:
+                    self.blocked_urls.append(url)
+                logger.error("fetch blocked by robots url=%s", url)
+                return ""
             if isinstance(e, PermanentError):
                 self.failed_urls[url] = msg
             logger.error("fetch failed permanently url=%s err=%s", url, msg)
@@ -313,11 +342,27 @@ class AsyncCrawler:
                 out[url] = result
         return out
 
+    def _attach_http_meta(self, page: dict, url: str) -> dict:
+        meta = self.response_meta.get(url) or {}
+        status = meta.get("status_code")
+        content_type = meta.get("content_type")
+        if status is not None:
+            page["status_code"] = int(status)
+        if content_type:
+            page["content_type"] = content_type
+        page_meta = dict(page.get("metadata") or {})
+        if status is not None:
+            page_meta["status_code"] = int(status)
+        if content_type:
+            page_meta["content_type"] = content_type
+        page["metadata"] = page_meta
+        return page
+
     async def fetch_and_parse(self, url: str) -> dict:
         try:
             html = await self.fetch_url(url)
         except Exception as e:
-            return self._empty_page(url, [f"fetch failed: {e}"])
+            return self._attach_http_meta(self._empty_page(url, [f"fetch failed: {e}"]), url)
 
         if not html:
             errors = ["fetch failed"]
@@ -325,15 +370,16 @@ class AsyncCrawler:
                 errors = ["blocked by robots.txt"]
             elif url in self.fetch_errors:
                 errors = [self.fetch_errors[url]]
-            return self._empty_page(url, errors)
+            return self._attach_http_meta(self._empty_page(url, errors), url)
 
         try:
-            return await self.parser.parse_html(html, url)
+            page = await self.parser.parse_html(html, url)
+            return self._attach_http_meta(page, url)
         except Exception as e:
             err = ParseError(str(e), url=url)
             self.retry_strategy.stats.record_error(err, url)
             logger.warning("parse error %s: %s", url, e)
-            return self._empty_page(url, [f"ParseError: {e}"])
+            return self._attach_http_meta(self._empty_page(url, [f"ParseError: {e}"]), url)
 
     @staticmethod
     def _empty_page(url: str, errors: list[str]) -> dict:
@@ -349,6 +395,10 @@ class AsyncCrawler:
             "lists": [],
             "errors": errors,
         }
+
+    def _pages_budget_used(self) -> int:
+        """Started pages: each visited URL counts (success, fail, or robots block)."""
+        return len(self.visited_urls)
 
     def _allowed_url(
         self,
@@ -424,8 +474,10 @@ class AsyncCrawler:
         self.url_depth = {}
         self.blocked_urls = []
         self.fetch_errors = {}
+        self.response_meta = {}
         self._last_request_at = None
         self._observed_gaps = []
+        self._domain_last_request = {}
         self._storage_buffer = []
         self.robots.blocked_count = 0
 
@@ -440,27 +492,20 @@ class AsyncCrawler:
         in_flight: set[asyncio.Task] = set()
 
         async def process(url: str) -> None:
-            if url in self.visited_urls:
-                return
-            if len(self.processed_urls) >= max_pages:
-                return
-            self.visited_urls.add(url)
+            # visited_urls already reserved when the task was scheduled (counts toward max_pages)
             depth = self.url_depth.get(url, 0)
 
             try:
                 page = await self.fetch_and_parse(url)
                 errors = page.get("errors") or []
                 if "blocked by robots.txt" in errors:
-                    self.failed_urls[url] = "blocked by robots.txt"
+                    # blocked_urls only — do not also put into failed_urls (stats double-count)
                     queue.mark_failed(url, "blocked by robots.txt")
                     return
                 if errors:
                     err = "; ".join(errors)
                     self.failed_urls[url] = err
                     queue.mark_failed(url, err)
-                    return
-
-                if len(self.processed_urls) >= max_pages:
                     return
 
                 self.processed_urls[url] = page
@@ -493,16 +538,18 @@ class AsyncCrawler:
                 self.failed_urls[url] = str(e)
                 queue.mark_failed(url, str(e))
 
-        while len(self.processed_urls) < max_pages:
+        while self._pages_budget_used() < max_pages or in_flight:
             while (
                 len(in_flight) < self.max_concurrent
-                and len(self.processed_urls) + len(in_flight) < max_pages
+                and self._pages_budget_used() < max_pages
             ):
                 url = await queue.get_next()
                 if url is None:
                     break
                 if url in self.visited_urls:
                     continue
+                # Reserve budget immediately so failures/blocks count toward max_pages
+                self.visited_urls.add(url)
                 task = asyncio.create_task(process(url))
                 in_flight.add(task)
                 task.add_done_callback(in_flight.discard)
